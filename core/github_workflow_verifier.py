@@ -121,7 +121,7 @@ class GitHubWorkflowVerifier:
             return "workflow_source_unavailable"
         raw = base64.b64decode("".join(encoded.split()), validate=True)
         actual = hashlib.sha1(
-            ("blob %d\\0" % len(raw)).encode("ascii") + raw
+            ("blob %d\0" % len(raw)).encode("ascii") + raw
         ).hexdigest()
         if not hmac.compare_digest(actual, expected):
             return "workflow_source_mismatch"
