@@ -34,18 +34,20 @@ def blob_sha(data):
     ).hexdigest()
 
 
-def actual_private_os():
+def actual_private_os(tmp_path):
     if sys.version_info < (3, 11):
         pytest.skip("Private OS source requires Python 3.11+ for typing.NotRequired")
     for filename, sha in EXPECTED.items():
-        assert blob_sha((ROOT / filename).read_bytes()) == sha
-    sys.path.insert(0, str(ROOT))
+        contents = (ROOT / (filename + ".txt")).read_bytes()
+        assert blob_sha(contents) == sha
+        (tmp_path / filename).write_bytes(contents)
+    sys.path.insert(0, str(tmp_path))
     try:
         ledger_module = importlib.import_module("approval_ledger")
         authority = importlib.import_module("rhns_dispatch_authority")
         return ledger_module.ApprovalLedger, authority
     finally:
-        sys.path.remove(str(ROOT))
+        sys.path.remove(str(tmp_path))
 
 
 class Reply:
@@ -81,7 +83,7 @@ class InProcessGitHub:
 
 
 def authorized_issuer(tmp_path):
-    ApprovalLedger, authority = actual_private_os()
+    ApprovalLedger, authority = actual_private_os(tmp_path)
     ledger = ApprovalLedger(str(tmp_path / "private-os-approvals.db"))
     request = authority.request_payload(
         tenant_id="tenant-test", dispatch_id="approvedrun12345",
