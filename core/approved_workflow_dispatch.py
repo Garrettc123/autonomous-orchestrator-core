@@ -214,10 +214,11 @@ class AuthorizedWorkflowDispatcher:
             db.execute(
                 """INSERT INTO workflow_receipts
                 (dispatch_id,tenant_id,repo,workflow,ref,request_key,
-                 state,evidence_json,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,'reserved','{}',?,?)""",
+                 workflow_blob_sha,state,evidence_json,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,'reserved','{}',?,?)""",
                 (dispatch_id, claims["tenant_id"], claims["repo"],
-                 claims["workflow"], claims["ref"], claims["request_key"], now, now),
+                 claims["workflow"], claims["ref"], claims["request_key"],
+                 claims["workflow_blob_sha"], now, now),
             )
             db.execute(
                 """INSERT INTO workflow_dispatch_approvals
