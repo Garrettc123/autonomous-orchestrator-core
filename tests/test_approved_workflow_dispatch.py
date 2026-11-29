@@ -1,6 +1,7 @@
 """Safety tests for authorized RHNS workflow dispatch. No network calls."""
 import base64
 import hashlib
+from pathlib import Path
 import hmac
 from datetime import datetime, timedelta, timezone
 
@@ -13,22 +14,11 @@ from core.workflow_receipts import WorkflowReceiptLedger
 
 
 SECRET = b"verified-approval-signing-key-for-tests-only"
-BLOB = "a" * 40
+BLOB = "eebfcd53046b32092644fc1e95ab2d63e5f0e665"
 SOURCE = (
-    "name: Defender Status\n"
-    "run-name: RHNS/{0}\n"
-    "on:\n  workflow_dispatch:\n    inputs:\n"
-    "      rhns_dispatch_id:\n        type: string\n"
-    "jobs:\n  security-status:\n    steps:\n"
-    "      - uses: actions/checkout@v4\n"
-    "      - uses: actions/setup-python@v5\n"
-    "      - name: Run Agent Source Syntax Gate\n"
-    "        run: python scripts/health-check.py\n"
-    "      - name: Count Agent Source Files\n"
-    "        run: find agents -name agent.py\n"
-    "      - name: Summary\n"
-    "        run: echo summary\n"
-)
+    Path(__file__).resolve().parent / "fixtures"
+    / "defender_status_report_nonnotifying_20261129.yml"
+).read_text(encoding="utf-8")
 
 
 class Reply:
@@ -335,7 +325,7 @@ def test_slack_notification_on_manual_dispatch_is_rejected(tmp_path):
     assert system.ledger.read(claims["dispatch_id"]) is None
 
 
-def test_schedule_only_slack_does_not_block_offline_canary(tmp_path):
+def test_unreviewed_schedule_only_change_does_not_bypass_release_pin(tmp_path):
     safe_source = (
         SOURCE + "      - name: Post Slack Status Report\n"
         "        if: github.event_name == 'schedule' && "
@@ -345,9 +335,9 @@ def test_schedule_only_slack_does_not_block_offline_canary(tmp_path):
     system, http = gateway(tmp_path, HTTP(source=safe_source))
     claims = approval()
     result = system.dispatch(claims, signature(claims), "provider-token")
-    assert result["reason"] == "dispatch_accepted_completion_pending"
-    assert len(http.gets) == 2
-    assert len(http.posts) == 1
+    assert result["reason"] == "approved_workflow_not_live"
+    assert len(http.gets) == 1
+    assert http.posts == []
 
 
 def test_invalid_workflow_base64_returns_unverified_without_post(tmp_path):
@@ -415,3 +405,32 @@ def test_exact_defender_pr4_source_contract_offline(tmp_path):
     assert len(http.gets) == 2
     assert len(http.posts) == 1
     assert system.ledger.read(claims["dispatch_id"])["state"] == "accepted"
+
+
+def test_signed_unreviewed_blob_is_rejected_without_provider_read(tmp_path):
+    system, http = gateway(tmp_path)
+    claims = approval(workflow_blob_sha="a" * 40)
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approval_invalid"
+    assert http.gets == [] and http.posts == []
+
+
+def test_provider_reported_blob_must_match_returned_bytes(tmp_path):
+    system, http = gateway(tmp_path, HTTP(
+        source=SOURCE + "# modified, even with reviewed sha metadata\n",
+        blob=BLOB,
+    ))
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approved_workflow_not_live"
+    assert len(http.gets) == 1
+    assert http.posts == []
+
+
+def test_exact_reviewed_workflow_is_required_for_run(tmp_path):
+    system, http = gateway(tmp_path)
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "dispatch_accepted_completion_pending"
+    assert len(http.gets) == 2
+    assert len(http.posts) == 1

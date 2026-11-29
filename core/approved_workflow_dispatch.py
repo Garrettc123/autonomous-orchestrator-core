@@ -30,6 +30,13 @@ APPROVAL_FIELDS = frozenset({
 ALLOWED_TARGETS = frozenset({
     ("Garrettc123/defender-os", "status-report.yml", "main"),
 })
+# Human-reviewed release artifact. A signed grant for a different workflow
+# source is not sufficient to change the executable release profile.
+REVIEWED_WORKFLOW_BLOBS = {
+    ("Garrettc123/defender-os", "status-report.yml", "main"): frozenset({
+        "eebfcd53046b32092644fc1e95ab2d63e5f0e665",
+    }),
+}
 CORRELATION_RE = re.compile(r"^[a-zA-Z0-9_-]{12,80}$")
 
 
@@ -66,6 +73,10 @@ def verify_approval(claims, signature, secret, now=None):  # noqa: C901
     scope = (claims["repo"], claims["workflow"], claims["ref"])
     if scope not in ALLOWED_TARGETS:
         raise PermissionError("Target outside approved safe workflow scope")
+    if claims["workflow_blob_sha"] not in REVIEWED_WORKFLOW_BLOBS.get(
+        scope, frozenset()
+    ):
+        raise PermissionError("Workflow blob lacks independent release review")
     if not isinstance(claims["intent_hash"], str):
         raise PermissionError("Missing intent digest")
     if not isinstance(claims["workflow_blob_sha"], str) or not re.fullmatch(
@@ -185,8 +196,15 @@ class AuthorizedWorkflowDispatcher:
             return False
         if body.get("sha") != claims["workflow_blob_sha"]:
             return False
-        source = base64.b64decode(body.get("content", ""), validate=True).decode("utf-8")
-        return manual_workflow_safe(source)
+        raw_source = base64.b64decode(body.get("content", ""), validate=True)
+        # Independently verify the Git blob bytes. Never trust a response's
+        # reported sha if the returned content does not hash to that object.
+        git_blob = hashlib.sha1(
+            ("blob %d\0" % len(raw_source)).encode("ascii") + raw_source
+        ).hexdigest()
+        if not hmac.compare_digest(git_blob, claims["workflow_blob_sha"]):
+            return False
+        return manual_workflow_safe(raw_source.decode("utf-8"))
 
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
