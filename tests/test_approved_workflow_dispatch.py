@@ -388,3 +388,30 @@ def test_unreviewed_notification_step_is_denied(tmp_path):
     result = system.dispatch(claims, signature(claims), "provider-token")
     assert result["reason"] == "approved_workflow_not_live"
     assert http.posts == []
+
+
+def test_exact_defender_pr4_source_contract_offline(tmp_path):
+    """Verify actual reviewed Defender bytes, SHA and no-outbound parser.
+
+    Uses a fake in-process HTTP transport; this does not start GitHub Actions.
+    """
+    from pathlib import Path
+
+    fixture = (
+        Path(__file__).resolve().parent / "fixtures"
+        / "defender_status_report_nonnotifying_20261129.yml"
+    )
+    raw = fixture.read_bytes()
+    blob = hashlib.sha1(
+        ("blob %d\\0" % len(raw)).encode("ascii") + raw
+    ).hexdigest()
+    assert blob == "eebfcd53046b32092644fc1e95ab2d63e5f0e665"
+    system, http = gateway(
+        tmp_path, HTTP(source=raw.decode("utf-8"), blob=blob)
+    )
+    claims = approval(workflow_blob_sha=blob)
+    result = system.dispatch(claims, signature(claims), "test-only-provider-token")
+    assert result["reason"] == "dispatch_accepted_completion_pending"
+    assert len(http.gets) == 2
+    assert len(http.posts) == 1
+    assert system.ledger.read(claims["dispatch_id"])["state"] == "accepted"
