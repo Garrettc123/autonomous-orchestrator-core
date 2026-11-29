@@ -195,11 +195,13 @@ def test_expiry_rechecked_after_reservation(tmp_path, monkeypatch):
     claims = approval()
     original = module.verify_approval
     calls = []
+
     def verify(*args, **kwargs):
         calls.append(True)
         if len(calls) == 2:
             kwargs["now"] = datetime.now(timezone.utc) + timedelta(minutes=10)
         return original(*args, **kwargs)
+
     monkeypatch.setattr(module, "verify_approval", verify)
     result = system.dispatch(claims, signature(claims), "provider-token")
     assert result["reason"] == "approval_expired_before_dispatch"
