@@ -138,11 +138,14 @@ class AuthorizedWorkflowDispatcher:
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
         dispatch_id = claims["dispatch_id"]
-        self.ledger.reserve(
-            dispatch_id, claims["tenant_id"], claims["repo"], claims["workflow"],
-            claims["ref"], claims["request_key"],
-        )
-        with sqlite3.connect(self.ledger.path, timeout=10) as db:
+        with self.ledger._connect() as db:
+            now = utcnow()
+            db.execute("""INSERT INTO workflow_receipts
+                (dispatch_id,tenant_id,repo,workflow,ref,request_key,
+                 state,evidence_json,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,'reserved','{}',?,?)""",
+                (dispatch_id, claims["tenant_id"], claims["repo"],
+                 claims["workflow"], claims["ref"], claims["request_key"], now, now))
             db.execute(
                 """INSERT INTO workflow_dispatch_approvals
                 (dispatch_id,approval_id,approved_by,policy_version,
@@ -212,4 +215,9 @@ class AuthorizedWorkflowDispatcher:
             return {"status": "unverified", "reason": "duplicate_or_existing_dispatch"}
         except (OSError, sqlite3.Error):
             return {"status": "unverified", "reason": "durable_reservation_failed"}
+        try:
+            verify_approval(claims, signature, self.verification_secret)
+        except PermissionError:
+            return {"status": "denied", "reason": "approval_expired_before_dispatch",
+                    "receipt_id": claims["dispatch_id"]}
         return self._post_once(claims, github_token)
