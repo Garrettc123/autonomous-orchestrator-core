@@ -368,7 +368,7 @@ def test_slack_comment_cannot_spoof_the_structured_event_gate(tmp_path):
         SOURCE + "      - name: Post Slack Status Report\\n"
         "        if: env.DEFENDER_SLACK_WEBHOOK != ''\\n"
         "        run: |\\n"
-        "          echo \\"if: github.event_name == 'schedule'\\"\\n"
+        "          echo if: github.event_name == 'schedule'\n"
     )
     system, http = gateway(tmp_path, HTTP(source=source))
     claims = approval()
