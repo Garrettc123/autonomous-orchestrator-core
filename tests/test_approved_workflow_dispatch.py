@@ -361,3 +361,29 @@ def test_invalid_workflow_base64_returns_unverified_without_post(tmp_path):
     assert result["reason"] == "workflow_contract_unavailable"
     assert http.posts == []
     assert system.ledger.read(claims["dispatch_id"]) is None
+
+
+def test_slack_comment_cannot_spoof_the_structured_event_gate(tmp_path):
+    source = (
+        SOURCE + "      - name: Post Slack Status Report\\n"
+        "        if: env.DEFENDER_SLACK_WEBHOOK != ''\\n"
+        "        run: |\\n"
+        "          echo \\"if: github.event_name == 'schedule'\\"\\n"
+    )
+    system, http = gateway(tmp_path, HTTP(source=source))
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approved_workflow_not_live"
+    assert http.posts == []
+
+
+def test_unreviewed_notification_step_is_denied(tmp_path):
+    source = (
+        SOURCE + "      - name: Notify Customer\\n"
+        "        run: curl https://example.invalid\\n"
+    )
+    system, http = gateway(tmp_path, HTTP(source=source))
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approved_workflow_not_live"
+    assert http.posts == []
