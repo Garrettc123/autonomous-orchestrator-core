@@ -207,3 +207,60 @@ def test_expiry_rechecked_after_reservation(tmp_path, monkeypatch):
     assert result["reason"] == "approval_expired_before_dispatch"
     assert not http.posts
     assert system.ledger.read(claims["dispatch_id"])["state"] == "reserved"
+
+
+def test_offline_dispatch_receipt_lifecycle_is_persisted(tmp_path):
+    """No external requests: fake GitHub acceptance and independently applied receipt."""
+    import sqlite3
+
+    system, http = gateway(tmp_path)
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "test-only-provider-token")
+    assert result["reason"] == "dispatch_accepted_completion_pending"
+    assert system.ledger.read(claims["dispatch_id"])["state"] == "accepted"
+    with sqlite3.connect(system.ledger.path) as db:
+        row = db.execute(
+            "SELECT approval_id,approval_digest FROM workflow_dispatch_approvals "
+            "WHERE dispatch_id=?", (claims["dispatch_id"],)
+        ).fetchone()
+    assert row == (claims["approval_id"], hashlib.sha256(canonical(claims)).hexdigest())
+
+    run_id, head_sha = 123456789, "f" * 40
+    system.ledger.bind_run(claims["dispatch_id"], run_id, head_sha)
+    receipt = system.ledger.reconcile(
+        claims["dispatch_id"], run_id, head_sha, "completed", "success",
+        {"provider_run_id": run_id, "head_sha": head_sha, "source": "offline-test"},
+    )
+    assert receipt["state"] == "completed"
+    assert receipt["conclusion"] == "success"
+    again = system.dispatch(claims, signature(claims), "test-only-provider-token")
+    assert again["reason"] == "duplicate_or_existing_dispatch"
+    assert len(http.posts) == 1
+
+
+def test_concurrent_reservations_same_tenant_request_key_post_only_once(tmp_path):
+    """Concurrent independent approvals cannot double-dispatch one logical request."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    system, http = gateway(tmp_path)
+    first = approval()
+    second = approval(
+        approval_id="second-approved-record",
+        dispatch_id="approvedrun67890",
+    )
+    barrier = Barrier(2)
+
+    def submit(claims):
+        barrier.wait(timeout=5)
+        return system.dispatch(claims, signature(claims), "test-only-provider-token")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(submit, first)
+        b = pool.submit(submit, second)
+        results = [a.result(), b.result()]
+    assert sorted(result["reason"] for result in results) == [
+        "dispatch_accepted_completion_pending", "duplicate_or_existing_dispatch",
+    ]
+    assert len(http.posts) == 1
+    assert len(system.ledger.unresolved()) == 1
