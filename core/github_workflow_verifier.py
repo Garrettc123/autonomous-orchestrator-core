@@ -5,6 +5,10 @@ dispatches a workflow and never infers a business outcome from a green CI job.
 Expected run-name: RHNS/<opaque dispatch_id>. The target workflow must support
 that run-name and its dispatch must be reserved in WorkflowReceiptLedger.
 """
+import base64
+import binascii
+import hashlib
+import hmac
 import re
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -90,6 +94,39 @@ class GitHubWorkflowVerifier:
                 break
         return matches
 
+    def _verify_workflow_provenance(self, receipt, run, token):
+        """Prove the run's commit contains the independently approved file.
+
+        Checking main at dispatch-time alone cannot rule out a mutable-ref
+        race. Never finalize a signed dispatch without proof at run.head_sha.
+        """
+        expected = receipt.get("workflow_blob_sha")
+        if not isinstance(expected, str) or not re.fullmatch(
+            r"[a-f0-9]{40}", expected
+        ):
+            return "workflow_source_pin_missing"
+        commit = run.get("head_sha")
+        if not isinstance(commit, str) or not re.fullmatch(
+            r"[a-f0-9]{40}", commit
+        ):
+            return "provider_sha_invalid"
+        owner, name = receipt["repo"].split("/", 1)
+        endpoint = ("/repos/" + quote(owner) + "/" + quote(name) +
+                    "/contents/.github/workflows/" + quote(receipt["workflow"]))
+        source = self._get(token, endpoint, params={"ref": commit})
+        if source.get("sha") != expected:
+            return "workflow_source_mismatch"
+        encoded = source.get("content")
+        if not isinstance(encoded, str):
+            return "workflow_source_unavailable"
+        raw = base64.b64decode("".join(encoded.split()), validate=True)
+        actual = hashlib.sha1(
+            ("blob %d\\0" % len(raw)).encode("ascii") + raw
+        ).hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            return "workflow_source_mismatch"
+        return None
+
     def reconcile(self, dispatch_id, token):  # noqa: C901 - explicit fail-closed branches
         """Return terminal workflow evidence only after authenticated API reads.
 
@@ -126,6 +163,9 @@ class GitHubWorkflowVerifier:
             run = self._get(token, endpoint)
             if not self._matches(run, receipt) or run["id"] != run_id:
                 return {"status": "unverified", "reason": "provider_identity_mismatch"}
+            source_error = self._verify_workflow_provenance(receipt, run, token)
+            if source_error is not None:
+                return {"status": "unverified", "reason": source_error}
             if receipt["state"] == "accepted":
                 self.ledger.bind_run(dispatch_id, run_id, run["head_sha"])
             elif receipt["head_sha"] != run["head_sha"]:
@@ -142,6 +182,7 @@ class GitHubWorkflowVerifier:
                 "run_id": run_id,
                 "head_sha": run["head_sha"],
                 "workflow_path": run["path"],
+                "workflow_blob_sha": receipt["workflow_blob_sha"],
                 "url": run.get("html_url", ""),
                 "conclusion": conclusion,
                 "run_attempt": run["run_attempt"],
@@ -156,5 +197,6 @@ class GitHubWorkflowVerifier:
                 "receipt_id": dispatch_id,
                 "provider_run_id": run_id,
             }
-        except (requests.RequestException, ValueError, KeyError, TypeError):
+        except (requests.RequestException, ValueError, KeyError, TypeError,
+                binascii.Error, UnicodeError):
             return {"status": "unverified", "reason": "provider_reconciliation_failed"}
