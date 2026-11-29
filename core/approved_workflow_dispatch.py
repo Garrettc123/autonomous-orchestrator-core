@@ -220,6 +220,13 @@ class AuthorizedWorkflowDispatcher:
         try:
             verify_approval(claims, signature, self.verification_secret)
         except PermissionError:
+            try:
+                self.ledger.deny_before_dispatch(
+                    claims["dispatch_id"], "approval_expired_before_dispatch"
+                )
+            except (OSError, sqlite3.Error, ValueError):
+                return {"status": "unverified", "reason": "pre_dispatch_denial_not_persisted",
+                        "receipt_id": claims["dispatch_id"]}
             return {"status": "denied", "reason": "approval_expired_before_dispatch",
                     "receipt_id": claims["dispatch_id"]}
         return self._post_once(claims, github_token)
