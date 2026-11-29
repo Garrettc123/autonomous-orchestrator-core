@@ -15,6 +15,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import requests
+import yaml
 
 from .workflow_receipts import WorkflowReceiptLedger, utcnow
 
@@ -136,14 +137,48 @@ class AuthorizedWorkflowDispatcher:
             "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
         )):
             return False
-        # A workflow that may notify Slack on manual dispatch is not a
-        # no-outbound canary, even if its content SHA was approved.
-        if "Post Slack Status Report" in source:
-            notify = source.split("Post Slack Status Report", 1)[1]
-            notify = notify.split("- name:", 1)[0]
-            if "if: github.event_name == 'schedule'" not in notify:
+        # Validate parsed step fields, not substrings that can be spoofed in
+        # comments or shell bodies. Reject unreviewed workflow capabilities.
+        try:
+            document = yaml.safe_load(source)
+        except yaml.YAMLError:
+            return False
+        if not isinstance(document, dict):
+            return False
+        jobs = document.get("jobs")
+        if not isinstance(jobs, dict) or set(jobs) != {"security-status"}:
+            return False
+        job = jobs["security-status"]
+        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+            return False
+        allowed_names = {
+            "Run Agent Source Syntax Gate", "Count Agent Source Files",
+            "Post Slack Status Report", "Summary",
+        }
+        required_names = allowed_names - {"Post Slack Status Report"}
+        present = set()
+        for step in job["steps"]:
+            if not isinstance(step, dict):
                 return False
-        return True
+            action = step.get("uses")
+            if action is not None:
+                if action not in ("actions/checkout@v4", "actions/setup-python@v5"):
+                    return False
+                continue
+            name = step.get("name")
+            if name not in allowed_names or name in present:
+                return False
+            present.add(name)
+            if name == "Post Slack Status Report":
+                if step.get("if") != (
+                    "github.event_name == 'schedule' && "
+                    "env.DEFENDER_SLACK_WEBHOOK != ''"
+                ):
+                    return False
+            elif re.search(r"\\b(?:curl|wget|nc|netcat|socat)\\b",
+                           str(step.get("run", ""))):
+                return False
+        return required_names.issubset(present)
 
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
