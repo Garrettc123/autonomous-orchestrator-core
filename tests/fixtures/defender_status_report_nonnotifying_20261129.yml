@@ -1,0 +1,80 @@
+name: Defender OS — Security Status Report
+run-name: ${{ inputs.rhns_dispatch_id && format('RHNS/{0}', inputs.rhns_dispatch_id) || format('Scheduled Defender {0}', github.run_id) }}
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # Every 6 hours
+  workflow_dispatch:
+    inputs:
+      rhns_dispatch_id:
+        description: "Opaque RHNS dispatch correlation ID"
+        required: false
+        type: string
+      verbose:
+        description: "Enable verbose output"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  security-status:
+    name: Security Status Report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      
+      - name: Run Agent Source Syntax Gate
+        id: health
+        run: |
+          python scripts/health-check.py
+          echo "syntax_status=PASS" >> $GITHUB_OUTPUT
+      
+      - name: Count Agent Source Files
+        id: count
+        run: |
+          COUNT=$(find agents -name "agent.py" | wc -l)
+          echo "agent_count=$COUNT" >> $GITHUB_OUTPUT
+          echo "Agent source files: $COUNT (not live runtime status)"
+      
+      - name: Post Slack Status Report
+        if: github.event_name == 'schedule' && env.DEFENDER_SLACK_WEBHOOK != ''
+        env:
+          DEFENDER_SLACK_WEBHOOK: ${{ secrets.DEFENDER_SLACK_WEBHOOK }}
+        run: |
+          HEALTH="${{ steps.health.outputs.syntax_status }}"
+          COUNT="${{ steps.count.outputs.agent_count }}"
+          TS=$(date -u "+%Y-%m-%d %H:%M UTC")
+          
+          if [ "$HEALTH" = "PASS" ]; then
+            EMOJI="✅"
+            STATUS="SOURCE SYNTAX VALID; RUNTIME UNVERIFIED"
+          else
+            EMOJI="⚠️"
+            STATUS="SOURCE SYNTAX FAILED; RUNTIME UNVERIFIED"
+          fi
+          
+          curl -s -X POST "$DEFENDER_SLACK_WEBHOOK" \
+            -H "Content-type: application/json" \
+            --data "{
+              \"text\": \"$EMOJI *Defender OS Status* | $STATUS | $COUNT source files (runtime unverified) | $TS\",
+              \"username\": \"Defender OS\",
+              \"icon_emoji\": \":shield:\"
+            }" || echo "Slack notify skipped (webhook not configured)"
+      
+      - name: Summary
+        run: |
+          echo "## Defender OS — Security Status" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Agent Source Files | ${{ steps.count.outputs.agent_count }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source Syntax Gate | ${{ steps.health.outputs.syntax_status }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Runtime Protection | UNVERIFIED |" >> $GITHUB_STEP_SUMMARY
+          echo "| Timestamp | $(date -u) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Repo | defender-os |" >> $GITHUB_STEP_SUMMARY

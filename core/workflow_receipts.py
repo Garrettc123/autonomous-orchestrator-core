@@ -64,6 +64,34 @@ class WorkflowReceiptLedger:
             if cur.rowcount != 1:
                 raise ValueError("Receipt not reserved or already transitioned")
 
+    def deny_before_dispatch(self, dispatch_id, reason):
+        """Finalize a reserved request that was denied before any provider POST.
+
+        The unique dispatch and tenant/request key remain consumed. This is not
+        an unknown provider outcome and must not enter retry/reconciliation.
+        """
+        if reason not in (
+            "approval_expired_before_dispatch",
+            "workflow_changed_before_dispatch",
+            "workflow_unavailable_before_dispatch",
+        ):
+            raise ValueError("Unsupported pre-dispatch denial reason")
+        evidence = json.dumps({
+            "reason": reason,
+            "external_dispatch_attempted": False,
+        }, sort_keys=True)
+        with self._connect() as db:
+            cur = db.execute(
+                """UPDATE workflow_receipts
+                SET state='denied', evidence_json=?, updated_at=?
+                WHERE dispatch_id=? AND state='reserved'
+                AND provider_run_id IS NULL""",
+                (evidence, utcnow(), dispatch_id),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("Only an unsubmitted reservation may be denied")
+        return self.read(dispatch_id)
+
     def bind_run(self, dispatch_id, provider_run_id, head_sha):
         """Bind a positively correlated provider run, not a guessed run."""
         if not isinstance(provider_run_id, int) or provider_run_id <= 0 or not head_sha:

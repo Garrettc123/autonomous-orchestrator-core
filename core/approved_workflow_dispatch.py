@@ -6,6 +6,7 @@ A reservation and an approval audit record are committed before any HTTP call.
 An ambiguous network outcome is never blindly retried.
 """
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -14,6 +15,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import requests
+import yaml
 
 from .workflow_receipts import WorkflowReceiptLedger, utcnow
 
@@ -88,6 +90,59 @@ def verify_approval(claims, signature, secret, now=None):  # noqa: C901
     return True
 
 
+def workflow_steps_safe(steps):
+    """Allow only reviewed static steps and schedule-gated Slack."""
+    allowed_names = {
+        "Run Agent Source Syntax Gate", "Count Agent Source Files",
+        "Post Slack Status Report", "Summary",
+    }
+    required_names = allowed_names - {"Post Slack Status Report"}
+    present = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        action = step.get("uses")
+        if action is not None:
+            if action not in ("actions/checkout@v4", "actions/setup-python@v5"):
+                return False
+            continue
+        name = step.get("name")
+        if name not in allowed_names or name in present:
+            return False
+        present.add(name)
+        if name == "Post Slack Status Report":
+            if step.get("if") != (
+                "github.event_name == 'schedule' && "
+                "env.DEFENDER_SLACK_WEBHOOK != ''"
+            ):
+                return False
+        elif re.search(r"(?<![A-Za-z0-9_])(?:curl|wget|nc|netcat|socat)(?![A-Za-z0-9_])",
+                       str(step.get("run", ""))):
+            return False
+    return required_names.issubset(present)
+
+
+def manual_workflow_safe(source):
+    """Validate structured workflow steps, not spoofable text fragments."""
+    if not all(token in source for token in (
+        "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
+    )):
+        return False
+    try:
+        document = yaml.safe_load(source)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    jobs = document.get("jobs")
+    if not isinstance(jobs, dict) or set(jobs) != {"security-status"}:
+        return False
+    job = jobs["security-status"]
+    if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+        return False
+    return workflow_steps_safe(job["steps"])
+
+
 class AuthorizedWorkflowDispatcher:
     """Approval-bound GitHub dispatch; no automatic retries or autonomous writes."""
 
@@ -130,19 +185,22 @@ class AuthorizedWorkflowDispatcher:
             return False
         if body.get("sha") != claims["workflow_blob_sha"]:
             return False
-        source = base64.b64decode(body.get("content", "")).decode("utf-8")
-        return all(token in source for token in (
-            "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
-        ))
+        source = base64.b64decode(body.get("content", ""), validate=True).decode("utf-8")
+        return manual_workflow_safe(source)
 
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
         dispatch_id = claims["dispatch_id"]
-        self.ledger.reserve(
-            dispatch_id, claims["tenant_id"], claims["repo"], claims["workflow"],
-            claims["ref"], claims["request_key"],
-        )
-        with sqlite3.connect(self.ledger.path, timeout=10) as db:
+        with self.ledger._connect() as db:
+            now = utcnow()
+            db.execute(
+                """INSERT INTO workflow_receipts
+                (dispatch_id,tenant_id,repo,workflow,ref,request_key,
+                 state,evidence_json,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,'reserved','{}',?,?)""",
+                (dispatch_id, claims["tenant_id"], claims["repo"],
+                 claims["workflow"], claims["ref"], claims["request_key"], now, now),
+            )
             db.execute(
                 """INSERT INTO workflow_dispatch_approvals
                 (dispatch_id,approval_id,approved_by,policy_version,
@@ -198,9 +256,19 @@ class AuthorizedWorkflowDispatcher:
         try:
             if not self._workflow_contract_is_live(claims, github_token):
                 return {"status": "denied", "reason": "approved_workflow_not_live"}
-        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError):
+        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError, binascii.Error):
             return {"status": "unverified", "reason": "workflow_contract_unavailable"}
         return None
+
+    def _deny_reserved(self, claims, reason):
+        """Persist an immutable no-POST outcome before returning denial."""
+        try:
+            self.ledger.deny_before_dispatch(claims["dispatch_id"], reason)
+        except (OSError, sqlite3.Error, ValueError):
+            return {"status": "unverified", "reason": "pre_dispatch_denial_not_persisted",
+                    "receipt_id": claims["dispatch_id"]}
+        return {"status": "denied", "reason": reason,
+                "receipt_id": claims["dispatch_id"]}
 
     def dispatch(self, claims, signature, github_token):
         denial = self._preflight(claims, signature, github_token)
@@ -212,4 +280,13 @@ class AuthorizedWorkflowDispatcher:
             return {"status": "unverified", "reason": "duplicate_or_existing_dispatch"}
         except (OSError, sqlite3.Error):
             return {"status": "unverified", "reason": "durable_reservation_failed"}
+        try:
+            verify_approval(claims, signature, self.verification_secret)
+        except PermissionError:
+            return self._deny_reserved(claims, "approval_expired_before_dispatch")
+        try:
+            if not self._workflow_contract_is_live(claims, github_token):
+                return self._deny_reserved(claims, "workflow_changed_before_dispatch")
+        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError, binascii.Error):
+            return self._deny_reserved(claims, "workflow_unavailable_before_dispatch")
         return self._post_once(claims, github_token)
