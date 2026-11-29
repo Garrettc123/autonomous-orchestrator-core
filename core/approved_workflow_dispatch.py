@@ -90,7 +90,6 @@ def verify_approval(claims, signature, secret, now=None):  # noqa: C901
     return True
 
 
-
 def workflow_steps_safe(steps):
     """Allow only reviewed static steps and schedule-gated Slack."""
     allowed_names = {
