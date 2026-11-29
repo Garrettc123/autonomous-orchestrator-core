@@ -40,12 +40,12 @@ class HTTP:
 def provider_source(**overrides):
     content = WORKFLOW_PATH.read_bytes()
     sha = hashlib.sha1(
-        ("blob %d\\0" % len(content)).encode("ascii") + content
+        ("blob %d\0" % len(content)).encode("ascii") + content
     ).hexdigest()
     assert sha == PIN
     encoded = base64.b64encode(content).decode("ascii")
     # GitHub Contents API may wrap base64 content on multiple lines.
-    wrapped = "\\n".join(encoded[i:i + 60] for i in range(0, len(encoded), 60))
+    wrapped = "\n".join(encoded[i:i + 60] for i in range(0, len(encoded), 60))
     return {"sha": PIN, "content": wrapped, **overrides}
 
 
