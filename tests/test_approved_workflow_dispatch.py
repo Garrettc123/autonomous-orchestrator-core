@@ -206,7 +206,15 @@ def test_expiry_rechecked_after_reservation(tmp_path, monkeypatch):
     result = system.dispatch(claims, signature(claims), "provider-token")
     assert result["reason"] == "approval_expired_before_dispatch"
     assert not http.posts
-    assert system.ledger.read(claims["dispatch_id"])["state"] == "reserved"
+    receipt = system.ledger.read(claims["dispatch_id"])
+    assert receipt["state"] == "denied"
+    assert receipt["provider_run_id"] is None
+    assert '"external_dispatch_attempted": false' in receipt["evidence_json"]
+    assert system.ledger.unresolved() == []
+    assert system.dispatch(claims, signature(claims), "provider-token")["reason"] == (
+        "duplicate_or_existing_dispatch"
+    )
+    assert not http.posts
 
 
 def test_offline_dispatch_receipt_lifecycle_is_persisted(tmp_path):
