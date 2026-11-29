@@ -131,9 +131,18 @@ class AuthorizedWorkflowDispatcher:
         if body.get("sha") != claims["workflow_blob_sha"]:
             return False
         source = base64.b64decode(body.get("content", "")).decode("utf-8")
-        return all(token in source for token in (
+        if not all(token in source for token in (
             "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
-        ))
+        )):
+            return False
+        # A workflow that may notify Slack on manual dispatch is not a
+        # no-outbound canary, even if its content SHA was approved.
+        if "Post Slack Status Report" in source:
+            notify = source.split("Post Slack Status Report", 1)[1]
+            notify = notify.split("- name:", 1)[0]
+            if "if: github.event_name == 'schedule'" not in notify:
+                return False
+        return True
 
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
@@ -207,6 +216,16 @@ class AuthorizedWorkflowDispatcher:
             return {"status": "unverified", "reason": "workflow_contract_unavailable"}
         return None
 
+    def _deny_reserved(self, claims, reason):
+        """Persist an immutable no-POST outcome before returning denial."""
+        try:
+            self.ledger.deny_before_dispatch(claims["dispatch_id"], reason)
+        except (OSError, sqlite3.Error, ValueError):
+            return {"status": "unverified", "reason": "pre_dispatch_denial_not_persisted",
+                    "receipt_id": claims["dispatch_id"]}
+        return {"status": "denied", "reason": reason,
+                "receipt_id": claims["dispatch_id"]}
+
     def dispatch(self, claims, signature, github_token):
         denial = self._preflight(claims, signature, github_token)
         if denial is not None:
@@ -220,13 +239,10 @@ class AuthorizedWorkflowDispatcher:
         try:
             verify_approval(claims, signature, self.verification_secret)
         except PermissionError:
-            try:
-                self.ledger.deny_before_dispatch(
-                    claims["dispatch_id"], "approval_expired_before_dispatch"
-                )
-            except (OSError, sqlite3.Error, ValueError):
-                return {"status": "unverified", "reason": "pre_dispatch_denial_not_persisted",
-                        "receipt_id": claims["dispatch_id"]}
-            return {"status": "denied", "reason": "approval_expired_before_dispatch",
-                    "receipt_id": claims["dispatch_id"]}
+            return self._deny_reserved(claims, "approval_expired_before_dispatch")
+        try:
+            if not self._workflow_contract_is_live(claims, github_token):
+                return self._deny_reserved(claims, "workflow_changed_before_dispatch")
+        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError):
+            return self._deny_reserved(claims, "workflow_unavailable_before_dispatch")
         return self._post_once(claims, github_token)
