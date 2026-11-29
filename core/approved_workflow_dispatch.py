@@ -6,6 +6,7 @@ A reservation and an approval audit record are committed before any HTTP call.
 An ambiguous network outcome is never blindly retried.
 """
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -130,7 +131,7 @@ class AuthorizedWorkflowDispatcher:
             return False
         if body.get("sha") != claims["workflow_blob_sha"]:
             return False
-        source = base64.b64decode(body.get("content", "")).decode("utf-8")
+        source = base64.b64decode(body.get("content", ""), validate=True).decode("utf-8")
         if not all(token in source for token in (
             "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
         )):
@@ -212,7 +213,7 @@ class AuthorizedWorkflowDispatcher:
         try:
             if not self._workflow_contract_is_live(claims, github_token):
                 return {"status": "denied", "reason": "approved_workflow_not_live"}
-        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError):
+        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError, binascii.Error):
             return {"status": "unverified", "reason": "workflow_contract_unavailable"}
         return None
 
@@ -243,6 +244,6 @@ class AuthorizedWorkflowDispatcher:
         try:
             if not self._workflow_contract_is_live(claims, github_token):
                 return self._deny_reserved(claims, "workflow_changed_before_dispatch")
-        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError):
+        except (requests.RequestException, ValueError, TypeError, UnicodeError, OSError, binascii.Error):
             return self._deny_reserved(claims, "workflow_unavailable_before_dispatch")
         return self._post_once(claims, github_token)
