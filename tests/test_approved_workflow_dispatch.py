@@ -403,7 +403,7 @@ def test_exact_defender_pr4_source_contract_offline(tmp_path):
     )
     raw = fixture.read_bytes()
     blob = hashlib.sha1(
-        ("blob %d\\0" % len(raw)).encode("ascii") + raw
+        ("blob %d\0" % len(raw)).encode("ascii") + raw
     ).hexdigest()
     assert blob == "eebfcd53046b32092644fc1e95ab2d63e5f0e665"
     system, http = gateway(
