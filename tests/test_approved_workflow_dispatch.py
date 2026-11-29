@@ -30,6 +30,7 @@ SOURCE = (
     "        run: echo summary\n"
 )
 
+
 class Reply:
     def __init__(self, code=204, data=None):
         self.status_code = code
