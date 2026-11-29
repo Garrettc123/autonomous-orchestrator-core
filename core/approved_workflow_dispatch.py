@@ -90,6 +90,60 @@ def verify_approval(claims, signature, secret, now=None):  # noqa: C901
     return True
 
 
+
+def workflow_steps_safe(steps):
+    """Allow only reviewed static steps and schedule-gated Slack."""
+    allowed_names = {
+        "Run Agent Source Syntax Gate", "Count Agent Source Files",
+        "Post Slack Status Report", "Summary",
+    }
+    required_names = allowed_names - {"Post Slack Status Report"}
+    present = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            return False
+        action = step.get("uses")
+        if action is not None:
+            if action not in ("actions/checkout@v4", "actions/setup-python@v5"):
+                return False
+            continue
+        name = step.get("name")
+        if name not in allowed_names or name in present:
+            return False
+        present.add(name)
+        if name == "Post Slack Status Report":
+            if step.get("if") != (
+                "github.event_name == 'schedule' && "
+                "env.DEFENDER_SLACK_WEBHOOK != ''"
+            ):
+                return False
+        elif re.search(r"(?<![A-Za-z0-9_])(?:curl|wget|nc|netcat|socat)(?![A-Za-z0-9_])",
+                       str(step.get("run", ""))):
+            return False
+    return required_names.issubset(present)
+
+
+def manual_workflow_safe(source):
+    """Validate structured workflow steps, not spoofable text fragments."""
+    if not all(token in source for token in (
+        "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
+    )):
+        return False
+    try:
+        document = yaml.safe_load(source)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    jobs = document.get("jobs")
+    if not isinstance(jobs, dict) or set(jobs) != {"security-status"}:
+        return False
+    job = jobs["security-status"]
+    if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+        return False
+    return workflow_steps_safe(job["steps"])
+
+
 class AuthorizedWorkflowDispatcher:
     """Approval-bound GitHub dispatch; no automatic retries or autonomous writes."""
 
@@ -133,52 +187,7 @@ class AuthorizedWorkflowDispatcher:
         if body.get("sha") != claims["workflow_blob_sha"]:
             return False
         source = base64.b64decode(body.get("content", ""), validate=True).decode("utf-8")
-        if not all(token in source for token in (
-            "run-name:", "RHNS/{0}", "rhns_dispatch_id:", "workflow_dispatch:",
-        )):
-            return False
-        # Validate parsed step fields, not substrings that can be spoofed in
-        # comments or shell bodies. Reject unreviewed workflow capabilities.
-        try:
-            document = yaml.safe_load(source)
-        except yaml.YAMLError:
-            return False
-        if not isinstance(document, dict):
-            return False
-        jobs = document.get("jobs")
-        if not isinstance(jobs, dict) or set(jobs) != {"security-status"}:
-            return False
-        job = jobs["security-status"]
-        if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
-            return False
-        allowed_names = {
-            "Run Agent Source Syntax Gate", "Count Agent Source Files",
-            "Post Slack Status Report", "Summary",
-        }
-        required_names = allowed_names - {"Post Slack Status Report"}
-        present = set()
-        for step in job["steps"]:
-            if not isinstance(step, dict):
-                return False
-            action = step.get("uses")
-            if action is not None:
-                if action not in ("actions/checkout@v4", "actions/setup-python@v5"):
-                    return False
-                continue
-            name = step.get("name")
-            if name not in allowed_names or name in present:
-                return False
-            present.add(name)
-            if name == "Post Slack Status Report":
-                if step.get("if") != (
-                    "github.event_name == 'schedule' && "
-                    "env.DEFENDER_SLACK_WEBHOOK != ''"
-                ):
-                    return False
-            elif re.search(r"(?<![A-Za-z0-9_])(?:curl|wget|nc|netcat|socat)(?![A-Za-z0-9_])",
-                           str(step.get("run", ""))):
-                return False
-        return required_names.issubset(present)
+        return manual_workflow_safe(source)
 
     def _reserve_with_approval(self, claims):
         """Persist the idempotent reservation and signed approval before POST."""
