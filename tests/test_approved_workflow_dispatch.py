@@ -272,3 +272,84 @@ def test_concurrent_reservations_same_tenant_request_key_post_only_once(tmp_path
     ]
     assert len(http.posts) == 1
     assert len(system.ledger.unresolved()) == 1
+
+
+def test_changed_workflow_between_preflight_and_post_is_denied(tmp_path):
+    """A changed blob after reservation never receives a dispatch POST."""
+    class ChangeAfterFirstRead(HTTP):
+        def get(self, url, **kwargs):
+            if self.gets:
+                self.blob = "b" * 40
+            return super().get(url, **kwargs)
+
+    system, http = gateway(tmp_path, ChangeAfterFirstRead())
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["status"] == "denied"
+    assert result["reason"] == "workflow_changed_before_dispatch"
+    assert len(http.gets) == 2
+    assert http.posts == []
+    receipt = system.ledger.read(claims["dispatch_id"])
+    assert receipt["state"] == "denied"
+    assert '"external_dispatch_attempted": false' in receipt["evidence_json"]
+    assert system.ledger.unresolved() == []
+
+
+def test_workflow_source_outage_after_reservation_denies_without_post(tmp_path):
+    class LoseSourceAfterFirstRead(HTTP):
+        def get(self, url, **kwargs):
+            if self.gets:
+                raise requests.Timeout("GitHub source preflight unavailable")
+            return super().get(url, **kwargs)
+
+    system, http = gateway(tmp_path, LoseSourceAfterFirstRead())
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "workflow_unavailable_before_dispatch"
+    assert result["status"] == "denied"
+    assert len(http.gets) == 1
+    assert http.posts == []
+    assert system.ledger.read(claims["dispatch_id"])["state"] == "denied"
+
+
+def test_slack_notification_on_manual_dispatch_is_rejected(tmp_path):
+    unsafe_source = (
+        SOURCE + "      - name: Post Slack Status Report\n"
+        "        if: env.DEFENDER_SLACK_WEBHOOK != ''\n"
+        "        run: curl -X POST\n"
+    )
+    system, http = gateway(tmp_path, HTTP(source=unsafe_source))
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approved_workflow_not_live"
+    assert http.posts == []
+    assert system.ledger.read(claims["dispatch_id"]) is None
+
+
+def test_schedule_only_slack_does_not_block_offline_canary(tmp_path):
+    safe_source = (
+        SOURCE + "      - name: Post Slack Status Report\n"
+        "        if: github.event_name == 'schedule' && "
+        "env.DEFENDER_SLACK_WEBHOOK != ''\n"
+        "        run: curl -X POST\n"
+    )
+    system, http = gateway(tmp_path, HTTP(source=safe_source))
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "dispatch_accepted_completion_pending"
+    assert len(http.gets) == 2
+    assert len(http.posts) == 1
+
+
+def test_invalid_workflow_base64_returns_unverified_without_post(tmp_path):
+    class InvalidContent(HTTP):
+        def get(self, url, **kwargs):
+            self.gets.append((url, kwargs))
+            return Reply(200, {"sha": BLOB, "content": "!not-base64!"})
+
+    system, http = gateway(tmp_path, InvalidContent())
+    claims = approval()
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "workflow_contract_unavailable"
+    assert http.posts == []
+    assert system.ledger.read(claims["dispatch_id"]) is None
