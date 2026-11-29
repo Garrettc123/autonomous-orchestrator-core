@@ -3,6 +3,7 @@
 No HTTP network calls, persistent production data, or actual dispatches.
 """
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import sqlite3
@@ -13,6 +14,7 @@ import pytest
 
 from core.approved_workflow_dispatch import AuthorizedWorkflowDispatcher, verify_approval
 from core.workflow_receipts import WorkflowReceiptLedger
+from core.github_workflow_verifier import GitHubWorkflowVerifier
 
 
 ROOT = Path(__file__).resolve().parent / "fixtures" / "private_os_auth_20261129"
@@ -180,4 +182,90 @@ def test_private_os_scope_mismatch_preserves_approval(tmp_path):
         assert db.execute(
             "SELECT used FROM approvals WHERE id=?", (approval_id,)
         ).fetchone()[0] == 0
+    ledger.close()
+
+
+class ObservedGitHub(InProcessGitHub):
+    """In-process provider with a correlated terminal run, never a network call."""
+
+    def __init__(self):
+        super().__init__()
+        self.run = None
+        self.tamper_run_source = False
+
+    def get(self, url, **kwargs):
+        if url.endswith("/actions/workflows/status-report.yml/runs"):
+            self.gets.append((url, kwargs))
+            return Reply(200, {"workflow_runs": [self.run]})
+        if url.endswith("/actions/runs/246810"):
+            self.gets.append((url, kwargs))
+            return Reply(200, self.run)
+        if (
+            self.tamper_run_source
+            and self.run is not None
+            and kwargs.get("params", {}).get("ref") == self.run["head_sha"]
+        ):
+            self.gets.append((url, kwargs))
+            return Reply(200, {
+                "sha": "d" * 40,
+                "content": base64.b64encode(self.source).decode("ascii"),
+            })
+        return super().get(url, **kwargs)
+
+
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_real_private_os_to_terminal_provider_receipt_offline(
+    tmp_path, source_changed
+):
+    ledger, authority, approval_id = authorized_issuer(tmp_path)
+    envelope = emit(ledger, authority, approval_id)
+    claims = envelope["claims"]
+    provider = ObservedGitHub()
+    receipt_ledger = WorkflowReceiptLedger(tmp_path / "reconciliation.db")
+    dispatcher = AuthorizedWorkflowDispatcher(
+        receipt_ledger, SECRET, enabled=True, http=provider
+    )
+    accepted = dispatcher.dispatch(
+        claims, envelope["signature"], "test-only-provider-token"
+    )
+    assert accepted["reason"] == "dispatch_accepted_completion_pending"
+    assert receipt_ledger.read(claims["dispatch_id"])["workflow_blob_sha"] == DEFENDER_SHA
+
+    # Fake run metadata is accepted as test data only. In production the
+    # verifier requires authenticated responses from the GitHub Actions API.
+    provider.run = {
+        "id": 246810,
+        "display_title": "RHNS/" + claims["dispatch_id"],
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "head_sha": "f" * 40,
+        "path": ".github/workflows/status-report.yml@refs/heads/main",
+        "repository": {"full_name": "Garrettc123/defender-os"},
+        "run_attempt": 1,
+        "created_at": (
+            datetime.now(timezone.utc) + timedelta(seconds=1)
+        ).isoformat(),
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/Garrettc123/defender-os/actions/runs/246810",
+    }
+    provider.tamper_run_source = source_changed
+    result = GitHubWorkflowVerifier(receipt_ledger, provider).reconcile(
+        claims["dispatch_id"], "test-only-provider-token"
+    )
+    if source_changed:
+        assert result["reason"] == "workflow_source_mismatch"
+        assert receipt_ledger.read(claims["dispatch_id"])["state"] == "accepted"
+    else:
+        assert result["status"] == "completed"
+        assert result["business_outcome"] == "unverified"
+        saved = receipt_ledger.read(claims["dispatch_id"])
+        assert saved["state"] == "completed"
+        assert saved["workflow_blob_sha"] == DEFENDER_SHA
+        assert saved["provider_run_id"] == 246810
+    assert len(provider.posts) == 1
+    assert dispatcher.dispatch(
+        claims, envelope["signature"], "test-only-provider-token"
+    )["reason"] == "duplicate_or_existing_dispatch"
+    assert len(provider.posts) == 1
     ledger.close()

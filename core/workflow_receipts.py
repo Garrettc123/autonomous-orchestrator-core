@@ -4,6 +4,7 @@ GitHub workflow_dispatch HTTP 204 proves acceptance only, never completion.
 Provider run identity and terminal conclusion must be recorded separately.
 """
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ class WorkflowReceiptLedger:
                 workflow TEXT NOT NULL,
                 ref TEXT NOT NULL,
                 request_key TEXT NOT NULL,
+                workflow_blob_sha TEXT,
                 provider_run_id INTEGER UNIQUE,
                 head_sha TEXT,
                 state TEXT NOT NULL,
@@ -35,6 +37,14 @@ class WorkflowReceiptLedger:
                 updated_at TEXT NOT NULL,
                 UNIQUE(tenant_id, request_key)
             )""")
+            # Migrate existing on-disk ledgers in place without losing receipts.
+            fields = {row[1] for row in db.execute(
+                "PRAGMA table_info(workflow_receipts)"
+            )}
+            if "workflow_blob_sha" not in fields:
+                db.execute(
+                    "ALTER TABLE workflow_receipts ADD COLUMN workflow_blob_sha TEXT"
+                )
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -42,17 +52,24 @@ class WorkflowReceiptLedger:
         db.execute("PRAGMA busy_timeout=10000")
         return db
 
-    def reserve(self, dispatch_id, tenant_id, repo, workflow, ref, request_key):
+    def reserve(self, dispatch_id, tenant_id, repo, workflow, ref, request_key,
+                workflow_blob_sha=None):
         """Reserve before dispatch. Reusing a key never permits a second dispatch."""
         if not all((dispatch_id, tenant_id, repo, workflow, ref, request_key)):
             raise ValueError("All receipt identity fields are required")
+        if workflow_blob_sha is not None and (
+            not isinstance(workflow_blob_sha, str)
+            or re.fullmatch(r"[a-f0-9]{40}", workflow_blob_sha) is None
+        ):
+            raise ValueError("Reviewed workflow Git blob SHA must be 40 lowercase hex chars")
         now = utcnow()
         with self._connect() as db:
             db.execute("""INSERT INTO workflow_receipts
                 (dispatch_id,tenant_id,repo,workflow,ref,request_key,
-                 state,evidence_json,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,'reserved','{}',?,?)""",
-                       (dispatch_id, tenant_id, repo, workflow, ref, request_key, now, now))
+                 workflow_blob_sha,state,evidence_json,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,'reserved','{}',?,?)""",
+                       (dispatch_id, tenant_id, repo, workflow, ref, request_key,
+                        workflow_blob_sha, now, now))
         return self.read(dispatch_id)
 
     def mark_accepted(self, dispatch_id):
