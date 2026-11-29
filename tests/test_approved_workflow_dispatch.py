@@ -175,3 +175,33 @@ def test_http_failure_never_fakes_completion(tmp_path):
     assert result["status"] == "unverified"
     assert result["reason"] == "dispatch_not_confirmed"
     assert system.ledger.read(claims["dispatch_id"])["state"] == "reserved"
+
+
+def test_duplicate_approval_rolls_back_second_reservation(tmp_path):
+    system, http = gateway(tmp_path)
+    first = approval()
+    system.dispatch(first, signature(first), "provider-token")
+    second = approval(dispatch_id="approvedrun67890", request_key="tenant-a:defender:two")
+    result = system.dispatch(second, signature(second), "provider-token")
+    assert result["reason"] == "duplicate_or_existing_dispatch"
+    assert system.ledger.read(second["dispatch_id"]) is None
+    assert len(system.ledger.unresolved()) == 1
+    assert len(http.posts) == 1
+
+
+def test_expiry_rechecked_after_reservation(tmp_path, monkeypatch):
+    from core import approved_workflow_dispatch as module
+    system, http = gateway(tmp_path)
+    claims = approval()
+    original = module.verify_approval
+    calls = []
+    def verify(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            kwargs["now"] = datetime.now(timezone.utc) + timedelta(minutes=10)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(module, "verify_approval", verify)
+    result = system.dispatch(claims, signature(claims), "provider-token")
+    assert result["reason"] == "approval_expired_before_dispatch"
+    assert not http.posts
+    assert system.ledger.read(claims["dispatch_id"])["state"] == "reserved"
