@@ -175,7 +175,7 @@ class AuthorizedWorkflowDispatcher:
                     "env.DEFENDER_SLACK_WEBHOOK != ''"
                 ):
                     return False
-            elif re.search(r"\\b(?:curl|wget|nc|netcat|socat)\\b",
+            elif re.search(r"(?<![A-Za-z0-9_])(?:curl|wget|nc|netcat|socat)(?![A-Za-z0-9_])",
                            str(step.get("run", ""))):
                 return False
         return required_names.issubset(present)
