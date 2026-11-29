@@ -70,7 +70,11 @@ class WorkflowReceiptLedger:
         The unique dispatch and tenant/request key remain consumed. This is not
         an unknown provider outcome and must not enter retry/reconciliation.
         """
-        if reason != "approval_expired_before_dispatch":
+        if reason not in (
+            "approval_expired_before_dispatch",
+            "workflow_changed_before_dispatch",
+            "workflow_unavailable_before_dispatch",
+        ):
             raise ValueError("Unsupported pre-dispatch denial reason")
         evidence = json.dumps({
             "reason": reason,
