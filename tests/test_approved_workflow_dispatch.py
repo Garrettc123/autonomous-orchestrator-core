@@ -19,8 +19,16 @@ SOURCE = (
     "run-name: RHNS/{0}\n"
     "on:\n  workflow_dispatch:\n    inputs:\n"
     "      rhns_dispatch_id:\n        type: string\n"
+    "jobs:\n  security-status:\n    steps:\n"
+    "      - uses: actions/checkout@v4\n"
+    "      - uses: actions/setup-python@v5\n"
+    "      - name: Run Agent Source Syntax Gate\n"
+    "        run: python scripts/health-check.py\n"
+    "      - name: Count Agent Source Files\n"
+    "        run: find agents -name agent.py\n"
+    "      - name: Summary\n"
+    "        run: echo summary\n"
 )
-
 
 class Reply:
     def __init__(self, code=204, data=None):
