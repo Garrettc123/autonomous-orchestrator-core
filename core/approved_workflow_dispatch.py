@@ -144,8 +144,8 @@ class AuthorizedWorkflowDispatcher:
                 (dispatch_id,tenant_id,repo,workflow,ref,request_key,
                  state,evidence_json,created_at,updated_at)
                 VALUES (?,?,?,?,?,?,'reserved','{}',?,?)""",
-                (dispatch_id, claims["tenant_id"], claims["repo"],
-                 claims["workflow"], claims["ref"], claims["request_key"], now, now))
+                    (dispatch_id, claims["tenant_id"], claims["repo"],
+                     claims["workflow"], claims["ref"], claims["request_key"], now, now))
             db.execute(
                 """INSERT INTO workflow_dispatch_approvals
                 (dispatch_id,approval_id,approved_by,policy_version,
